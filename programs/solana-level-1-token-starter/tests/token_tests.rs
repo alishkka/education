@@ -347,3 +347,132 @@ fn fails_on_same_source_destination() {
     let result = transfer_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, &token_account, token_program, 100);
     assert!(result.is_err());
 }
+
+fn burn_tokens(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    authority: &Keypair,
+    mint: &Pubkey,
+    source: &Pubkey,
+    token_program: Pubkey,
+    amount: u64,
+) -> Result<(), solana_transaction::TransactionError> {
+    let accounts = solana_level_1_token_starter::accounts::BurnTokens {
+        authority: authority.pubkey(),
+        mint: *mint,
+        source: *source,
+        token_program,
+    };
+    
+    let instruction = Instruction {
+        program_id: solana_level_1_token_starter::ID,
+        accounts: accounts
+            .to_account_metas(None)
+            .into_iter()
+            .map(|meta| AccountMeta { pubkey: meta.pubkey, is_signer: meta.is_signer, is_writable: meta.is_writable })
+            .collect(),
+        data: solana_level_1_token_starter::instruction::BurnTokens { amount }.data(),
+    };
+    
+    let blockhash = svm.latest_blockhash();
+    let message = Message::new(&[instruction], Some(&payer.pubkey()));
+    let transaction = Transaction::new(&[payer, authority], message, blockhash);
+    svm.send_transaction(transaction)
+}
+
+#[test]
+fn burns_tokens() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+    
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+
+    let amount_to_mint = 1_000_000;
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, amount_to_mint).unwrap();
+
+    let amount_to_burn = 300_000;
+    burn_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, amount_to_burn).unwrap();
+
+    let acc_info = svm.get_account(&token_account).unwrap();
+    let mut data_slice = acc_info.data.as_slice();
+    let state = TokenAccount::try_deserialize(&mut data_slice).unwrap();
+    assert_eq!(state.amount, amount_to_mint - amount_to_burn);
+
+    let mint_info = svm.get_account(&mint.pubkey()).unwrap();
+    let mut mint_data_slice = mint_info.data.as_slice();
+    let mint_state = Mint::try_deserialize(&mut mint_data_slice).unwrap();
+    assert_eq!(mint_state.supply, amount_to_mint - amount_to_burn);
+}
+
+#[test]
+fn fails_to_burn_zero_amount() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+    
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+
+    let result = burn_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, 0);
+    assert!(result.is_err());
+}
+
+#[test]
+fn fails_to_burn_with_wrong_authority() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+    
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1_000_000).unwrap();
+
+    let wrong_authority = Keypair::new();
+    let result = burn_tokens(&mut svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, token_program, 100);
+    assert!(result.is_err());
+}
+
+#[test]
+fn fails_to_burn_with_wrong_mint() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint1 = Keypair::new();
+    let mint2 = Keypair::new();
+    let owner = Keypair::new();
+    
+    create_token(&mut svm, &payer, &authority, &mint1, token_program);
+    create_token(&mut svm, &payer, &authority, &mint2, token_program);
+    
+    let token_account1 = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint1.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint1.pubkey(), &token_account1, token_program, 1_000_000).unwrap();
+
+    let result = burn_tokens(&mut svm, &payer, &owner, &mint2.pubkey(), &token_account1, token_program, 100);
+    assert!(result.is_err());
+}
+
+#[test]
+fn fails_to_burn_insufficient_balance() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+    
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    
+    let amount_to_mint = 100;
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, amount_to_mint).unwrap();
+
+    let result = burn_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, amount_to_mint + 1);
+    assert!(result.is_err());
+}

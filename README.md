@@ -128,3 +128,29 @@ cargo test --workspace --locked
 
 **Ожидаемый результат:**
 Все 8 интеграционных тестов успешно проходят и выводят статус `ok`. Программа собирается без ошибок и предупреждений (согласно зафиксированному стеку).
+
+## Архитектура тестов и команды запуска (Задание 2: burn_tokens)
+
+Для сжигания токенов была добавлена инструкция `burn_tokens` с использованием безопасного Anchor-окружения.
+
+**Account Constraints (Ограничения аккаунтов):**
+1. `authority`: Должен быть подписантом (`Signer`), чтобы подтвердить списание.
+2. `mint`: `InterfaceAccount<'info, Mint>`, проверяется соответствие `token_program`.
+3. `source`: `InterfaceAccount<'info, TokenAccount>`, проверяются сразу три инварианта: 
+   - `token::mint = mint` (соответствие токена)
+   - `token::authority = authority` (проверка владельца/разрешения)
+   - `token::token_program = token_program` (соответствие программы)
+4. Внутри `handler` добавлена проверка `require!(amount > 0, ...)`.
+
+**Добавленные тесты:**
+- `burns_tokens`: Успешное сжигание, проверка синхронного уменьшения баланса аккаунта источника и `supply` в `Mint`.
+- `fails_to_burn_zero_amount`: Ошибка при нулевом `amount`.
+- `fails_to_burn_with_wrong_authority`: Ошибка при подписи чужим аккаунтом.
+- `fails_to_burn_with_wrong_mint`: Ошибка при несоответствии токена (`Mint`) и аккаунта источника.
+- `fails_to_burn_insufficient_balance`: Ошибка при попытке сжечь больше токенов, чем есть на балансе.
+
+Команды для сборки и тестов остаются теми же, что и для Задания 1:
+```bash
+anchor build --ignore-keys
+cargo test --workspace --locked
+```
