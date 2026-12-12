@@ -111,11 +111,12 @@ cargo test --workspace --locked
 - `creates_associated_token_account`: Проверка создания ATA, валидация owner, mint и token_program.
 - `mints_tokens`: Проверка выпуска токенов с контролем изменения supply и баланса получателя.
 - `transfers_tokens`: Проверка перевода токенов с сохранением общего supply и правильным изменением балансов source/destination.
-- **Негативные сценарии**: 
-  - `fails_on_zero_amount`: Ошибка при нулевой сумме.
-  - `fails_on_wrong_authority`: Ошибка при использовании неверного authority.
-  - `fails_on_wrong_mint`: Ошибка при использовании другого mint для перевода.
-  - `fails_on_same_source_destination`: Ошибка при одинаковых source и destination.
+- **Негативные сценарии** (каждый сверяет конкретный код ошибки и то, что балансы и supply после отказа не изменились):
+  - `fails_to_mint_zero_amount`, `fails_to_transfer_zero_amount`: `AmountMustBePositive`.
+  - `fails_to_mint_with_wrong_authority`: `ConstraintMintMintAuthority`.
+  - `fails_to_transfer_with_wrong_authority`: `ConstraintTokenOwner`.
+  - `fails_on_wrong_mint`: `ConstraintTokenMint`.
+  - `fails_on_same_source_destination`: `ConstraintDuplicateMutableAccount`. Anchor отклоняет повторный mutable-аккаунт раньше, чем доходит до `SourceEqualsDestination`.
 
 **Команды сборки и тестирования:**
 ```bash
@@ -127,4 +128,4 @@ cargo test --workspace --locked
 ```
 
 **Ожидаемый результат:**
-Все 8 интеграционных тестов успешно проходят и выводят статус `ok`. Программа собирается без ошибок и предупреждений (согласно зафиксированному стеку).
+`anchor build` завершается успешно; `cargo test` проходит 10 интеграционных тестов из `token_tests.rs` и служебный `test_id`.
