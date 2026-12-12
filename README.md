@@ -111,11 +111,12 @@ cargo test --workspace --locked
 - `creates_associated_token_account`: Проверка создания ATA, валидация owner, mint и token_program.
 - `mints_tokens`: Проверка выпуска токенов с контролем изменения supply и баланса получателя.
 - `transfers_tokens`: Проверка перевода токенов с сохранением общего supply и правильным изменением балансов source/destination.
-- **Негативные сценарии**: 
-  - `fails_on_zero_amount`: Ошибка при нулевой сумме.
-  - `fails_on_wrong_authority`: Ошибка при использовании неверного authority.
-  - `fails_on_wrong_mint`: Ошибка при использовании другого mint для перевода.
-  - `fails_on_same_source_destination`: Ошибка при одинаковых source и destination.
+- **Негативные сценарии** (каждый сверяет конкретный код ошибки и то, что балансы и supply после отказа не изменились):
+  - `fails_to_mint_zero_amount`, `fails_to_transfer_zero_amount`: `AmountMustBePositive`.
+  - `fails_to_mint_with_wrong_authority`: `ConstraintMintMintAuthority`.
+  - `fails_to_transfer_with_wrong_authority`: `ConstraintTokenOwner`.
+  - `fails_on_wrong_mint`: `ConstraintTokenMint`.
+  - `fails_on_same_source_destination`: `ConstraintDuplicateMutableAccount`. Anchor отклоняет повторный mutable-аккаунт раньше, чем доходит до `SourceEqualsDestination`.
 
 **Команды сборки и тестирования:**
 ```bash
@@ -127,7 +128,7 @@ cargo test --workspace --locked
 ```
 
 **Ожидаемый результат:**
-Все 8 интеграционных тестов успешно проходят и выводят статус `ok`. Программа собирается без ошибок и предупреждений (согласно зафиксированному стеку).
+`anchor build` завершается успешно; `cargo test` проходит интеграционные тесты из `token_tests.rs` (10 из задания 1 и 5 для `burn_tokens`) и служебный `test_id`.
 
 ## Архитектура тестов и команды запуска (Задание 2: burn_tokens)
 
@@ -142,12 +143,14 @@ cargo test --workspace --locked
    - `token::token_program = token_program` (соответствие программы)
 4. Внутри `handler` добавлена проверка `require!(amount > 0, ...)`.
 
-**Добавленные тесты:**
-- `burns_tokens`: Успешное сжигание, проверка синхронного уменьшения баланса аккаунта источника и `supply` в `Mint`.
-- `fails_to_burn_zero_amount`: Ошибка при нулевом `amount`.
-- `fails_to_burn_with_wrong_authority`: Ошибка при подписи чужим аккаунтом.
-- `fails_to_burn_with_wrong_mint`: Ошибка при несоответствии токена (`Mint`) и аккаунта источника.
-- `fails_to_burn_insufficient_balance`: Ошибка при попытке сжечь больше токенов, чем есть на балансе.
+**Добавленные тесты** (негативные сверяют конкретный код ошибки и то, что баланс source и supply не изменились):
+- `burns_tokens`: успешное сжигание, баланс source и `supply` уменьшаются на одну и ту же сумму.
+- `fails_to_burn_zero_amount`: `AmountMustBePositive`.
+- `fails_to_burn_with_wrong_authority`: `ConstraintTokenOwner`.
+- `fails_to_burn_with_wrong_mint`: `ConstraintTokenMint`.
+- `fails_to_burn_insufficient_balance`: `InsufficientFunds` (код 1) от token program.
+
+Всего в `token_tests.rs` 15 интеграционных тестов.
 
 Команды для сборки и тестов остаются теми же, что и для Задания 1:
 ```bash
