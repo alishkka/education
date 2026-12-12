@@ -1,12 +1,14 @@
 use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
-use anchor_spl::token_2022::{Mint, TokenAccount};
+use anchor_spl::token_interface::{Mint, TokenAccount};
+use solana_instruction_error::InstructionError;
 use litesvm::LiteSVM;
 use solana_keypair::Keypair;
 use solana_message::{AccountMeta, Instruction, Message};
 use solana_signer::Signer;
-use solana_transaction::Transaction;
+use solana_level_1_token_starter::error::TokenStarterError;
+use solana_transaction::{Transaction, TransactionError};
 use std::{fs, path::PathBuf};
-use anchor_lang::prelude::Pubkey;
+use anchor_lang::{error::ErrorCode, prelude::Pubkey};
 
 const DECIMALS: u8 = 6;
 
@@ -117,7 +119,7 @@ fn mint_tokens(
     destination: &Pubkey,
     token_program: Pubkey,
     amount: u64,
-) -> Result<(), solana_transaction::TransactionError> {
+) -> Result<(), TransactionError> {
     let accounts = solana_level_1_token_starter::accounts::MintTokens {
         authority: authority.pubkey(),
         mint: *mint,
@@ -139,6 +141,8 @@ fn mint_tokens(
     let message = Message::new(&[instruction], Some(&payer.pubkey()));
     let transaction = Transaction::new(&[payer, authority], message, blockhash);
     svm.send_transaction(transaction)
+        .map(|_| ())
+        .map_err(|failed| failed.err)
 }
 
 fn transfer_tokens(
@@ -150,7 +154,7 @@ fn transfer_tokens(
     destination: &Pubkey,
     token_program: Pubkey,
     amount: u64,
-) -> Result<(), solana_transaction::TransactionError> {
+) -> Result<(), TransactionError> {
     let accounts = solana_level_1_token_starter::accounts::TransferTokens {
         authority: authority.pubkey(),
         mint: *mint,
@@ -173,6 +177,46 @@ fn transfer_tokens(
     let message = Message::new(&[instruction], Some(&payer.pubkey()));
     let transaction = Transaction::new(&[payer, authority], message, blockhash);
     svm.send_transaction(transaction)
+        .map(|_| ())
+        .map_err(|failed| failed.err)
+}
+
+fn token_amount(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
+    let account = svm.get_account(token_account).expect("token account must exist");
+    TokenAccount::try_deserialize(&mut account.data.as_slice())
+        .expect("deserialize account")
+        .amount
+}
+
+fn mint_supply(svm: &LiteSVM, mint: &Pubkey) -> u64 {
+    let account = svm.get_account(mint).expect("mint must exist");
+    Mint::try_deserialize(&mut account.data.as_slice())
+        .expect("deserialize mint")
+        .supply
+}
+
+/// Runs an instruction that must fail with exactly `code`, then checks that
+/// no listed token balance or mint supply has changed.
+fn assert_rejected(
+    svm: &mut LiteSVM,
+    token_accounts: &[Pubkey],
+    mints: &[Pubkey],
+    code: u32,
+    action: impl FnOnce(&mut LiteSVM) -> Result<(), TransactionError>,
+) {
+    let snapshot = |svm: &LiteSVM| {
+        let balances: Vec<u64> = token_accounts.iter().map(|key| token_amount(svm, key)).collect();
+        let supplies: Vec<u64> = mints.iter().map(|key| mint_supply(svm, key)).collect();
+        (balances, supplies)
+    };
+
+    let before = snapshot(svm);
+    let result = action(svm);
+    assert_eq!(
+        result,
+        Err(TransactionError::InstructionError(0, InstructionError::Custom(code)))
+    );
+    assert_eq!(snapshot(svm), before);
 }
 
 #[test]
@@ -279,34 +323,77 @@ fn transfers_tokens() {
 }
 
 #[test]
-fn fails_on_zero_amount() {
+fn fails_to_mint_zero_amount() {
     let token_program = anchor_spl::token_2022::ID;
     let (mut svm, payer) = setup_svm();
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
 
-    let result = mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 0);
-    assert!(result.is_err());
+    assert_rejected(&mut svm, &[token_account], &[mint.pubkey()], TokenStarterError::AmountMustBePositive.into(), |svm| {
+        mint_tokens(svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 0)
+    });
 }
 
 #[test]
-fn fails_on_wrong_authority() {
+fn fails_to_transfer_zero_amount() {
     let token_program = anchor_spl::token_2022::ID;
     let (mut svm, payer) = setup_svm();
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    let dest_owner = Keypair::new();
+    let dest_account = create_token_account(&mut svm, &payer, &dest_owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
 
+    assert_rejected(&mut svm, &[token_account, dest_account], &[mint.pubkey()], TokenStarterError::AmountMustBePositive.into(), |svm| {
+        transfer_tokens(svm, &payer, &owner, &mint.pubkey(), &token_account, &dest_account, token_program, 0)
+    });
+}
+
+#[test]
+fn fails_to_mint_with_wrong_authority() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
     let wrong_authority = Keypair::new();
-    let result = mint_tokens(&mut svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, token_program, 100);
-    assert!(result.is_err());
+
+    assert_rejected(&mut svm, &[token_account], &[mint.pubkey()], ErrorCode::ConstraintMintMintAuthority.into(), |svm| {
+        mint_tokens(svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, token_program, 100)
+    });
+}
+
+#[test]
+fn fails_to_transfer_with_wrong_authority() {
+    let token_program = anchor_spl::token_2022::ID;
+    let (mut svm, payer) = setup_svm();
+    let authority = Keypair::new();
+    let mint = Keypair::new();
+    let owner = Keypair::new();
+
+    create_token(&mut svm, &payer, &authority, &mint, token_program);
+    let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    let dest_owner = Keypair::new();
+    let dest_account = create_token_account(&mut svm, &payer, &dest_owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
+    let wrong_authority = Keypair::new();
+
+    assert_rejected(&mut svm, &[token_account, dest_account], &[mint.pubkey()], ErrorCode::ConstraintTokenOwner.into(), |svm| {
+        transfer_tokens(svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, &dest_account, token_program, 100)
+    });
 }
 
 #[test]
@@ -316,19 +403,26 @@ fn fails_on_wrong_mint() {
     let authority = Keypair::new();
     let mint1 = Keypair::new();
     let mint2 = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint1, token_program);
     create_token(&mut svm, &payer, &authority, &mint2, token_program);
-    
+
     let owner = Keypair::new();
     let token_account1 = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint1.pubkey(), token_program);
     let token_account2 = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint2.pubkey(), token_program);
 
     mint_tokens(&mut svm, &payer, &authority, &mint1.pubkey(), &token_account1, token_program, 1000).unwrap();
 
-    // Try to transfer from token_account1 to token_account2 using mint2 but token_account1 is for mint1
-    let result = transfer_tokens(&mut svm, &payer, &owner, &mint2.pubkey(), &token_account1, &token_account2, token_program, 100);
-    assert!(result.is_err());
+    // token_account1 belongs to mint1, but the transfer names mint2.
+    assert_rejected(
+        &mut svm,
+        &[token_account1, token_account2],
+        &[mint1.pubkey(), mint2.pubkey()],
+        ErrorCode::ConstraintTokenMint.into(),
+        |svm| {
+            transfer_tokens(svm, &payer, &owner, &mint2.pubkey(), &token_account1, &token_account2, token_program, 100)
+        },
+    );
 }
 
 #[test]
@@ -338,14 +432,22 @@ fn fails_on_same_source_destination() {
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
-
     mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
 
-    let result = transfer_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, &token_account, token_program, 100);
-    assert!(result.is_err());
+    // Anchor rejects a duplicated mutable account before the program's own
+    // SourceEqualsDestination constraint is evaluated.
+    assert_rejected(
+        &mut svm,
+        &[token_account],
+        &[mint.pubkey()],
+        ErrorCode::ConstraintDuplicateMutableAccount.into(),
+        |svm| {
+            transfer_tokens(svm, &payer, &owner, &mint.pubkey(), &token_account, &token_account, token_program, 100)
+        },
+    );
 }
 
 fn burn_tokens(
@@ -356,7 +458,7 @@ fn burn_tokens(
     source: &Pubkey,
     token_program: Pubkey,
     amount: u64,
-) -> Result<(), solana_transaction::TransactionError> {
+) -> Result<(), TransactionError> {
     let accounts = solana_level_1_token_starter::accounts::BurnTokens {
         authority: authority.pubkey(),
         mint: *mint,
@@ -378,6 +480,8 @@ fn burn_tokens(
     let message = Message::new(&[instruction], Some(&payer.pubkey()));
     let transaction = Transaction::new(&[payer, authority], message, blockhash);
     svm.send_transaction(transaction)
+        .map(|_| ())
+        .map_err(|failed| failed.err)
 }
 
 #[test]
@@ -415,12 +519,14 @@ fn fails_to_burn_zero_amount() {
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
 
-    let result = burn_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, 0);
-    assert!(result.is_err());
+    assert_rejected(&mut svm, &[token_account], &[mint.pubkey()], TokenStarterError::AmountMustBePositive.into(), |svm| {
+        burn_tokens(svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, 0)
+    });
 }
 
 #[test]
@@ -430,14 +536,15 @@ fn fails_to_burn_with_wrong_authority() {
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
-    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1_000_000).unwrap();
-
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 1000).unwrap();
     let wrong_authority = Keypair::new();
-    let result = burn_tokens(&mut svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, token_program, 100);
-    assert!(result.is_err());
+
+    assert_rejected(&mut svm, &[token_account], &[mint.pubkey()], ErrorCode::ConstraintTokenOwner.into(), |svm| {
+        burn_tokens(svm, &payer, &wrong_authority, &mint.pubkey(), &token_account, token_program, 100)
+    });
 }
 
 #[test]
@@ -448,16 +555,25 @@ fn fails_to_burn_with_wrong_mint() {
     let mint1 = Keypair::new();
     let mint2 = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint1, token_program);
     create_token(&mut svm, &payer, &authority, &mint2, token_program);
-    
-    let token_account1 = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint1.pubkey(), token_program);
-    mint_tokens(&mut svm, &payer, &authority, &mint1.pubkey(), &token_account1, token_program, 1_000_000).unwrap();
 
-    let result = burn_tokens(&mut svm, &payer, &owner, &mint2.pubkey(), &token_account1, token_program, 100);
-    assert!(result.is_err());
+    let token_account1 = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint1.pubkey(), token_program);
+    mint_tokens(&mut svm, &payer, &authority, &mint1.pubkey(), &token_account1, token_program, 1000).unwrap();
+
+    // token_account1 belongs to mint1, but the burn names mint2.
+    assert_rejected(
+        &mut svm,
+        &[token_account1],
+        &[mint1.pubkey(), mint2.pubkey()],
+        ErrorCode::ConstraintTokenMint.into(),
+        |svm| burn_tokens(svm, &payer, &owner, &mint2.pubkey(), &token_account1, token_program, 100),
+    );
 }
+
+// SPL Token `TokenError::InsufficientFunds`, returned by the token program itself.
+const INSUFFICIENT_FUNDS: u32 = 1;
 
 #[test]
 fn fails_to_burn_insufficient_balance() {
@@ -466,13 +582,12 @@ fn fails_to_burn_insufficient_balance() {
     let authority = Keypair::new();
     let mint = Keypair::new();
     let owner = Keypair::new();
-    
+
     create_token(&mut svm, &payer, &authority, &mint, token_program);
     let token_account = create_token_account(&mut svm, &payer, &owner.pubkey(), &mint.pubkey(), token_program);
-    
-    let amount_to_mint = 100;
-    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, amount_to_mint).unwrap();
+    mint_tokens(&mut svm, &payer, &authority, &mint.pubkey(), &token_account, token_program, 100).unwrap();
 
-    let result = burn_tokens(&mut svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, amount_to_mint + 1);
-    assert!(result.is_err());
+    assert_rejected(&mut svm, &[token_account], &[mint.pubkey()], INSUFFICIENT_FUNDS, |svm| {
+        burn_tokens(svm, &payer, &owner, &mint.pubkey(), &token_account, token_program, 101)
+    });
 }
