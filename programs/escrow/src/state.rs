@@ -1,6 +1,10 @@
 use anchor_lang::prelude::*;
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
+pub const ESCROW_SEED: &[u8] = b"escrow";
+pub const VAULT_SEED: &[u8] = b"vault";
+pub const COUNTER_SEED: &[u8] = b"counter";
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowStatus {
     Created,
     Funded,
@@ -9,6 +13,7 @@ pub enum EscrowStatus {
 }
 
 #[account]
+#[derive(Debug)]
 pub struct EscrowState {
     pub sender: Pubkey,
     pub receiver: Pubkey,
@@ -28,4 +33,19 @@ impl EscrowState {
         + 8  // deal_id
         + 1  // bump
         + 1; // status (enum)
+}
+
+/// Per-sender monotonic counter. It is never closed, so a `deal_id` that was
+/// used once can never be opened again, even after its `EscrowState` is closed.
+#[account]
+#[derive(Debug)]
+pub struct DealCounter {
+    pub next_deal_id: u64,
+    pub bump: u8,
+}
+
+impl DealCounter {
+    pub const INIT_SPACE: usize = 8 // discriminator
+        + 8  // next_deal_id
+        + 1; // bump
 }

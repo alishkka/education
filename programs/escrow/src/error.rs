@@ -12,4 +12,14 @@ pub enum EscrowError {
     MintMismatch,
     #[msg("Sender and receiver cannot be the same")]
     SameSenderAndReceiver,
+    #[msg("Receiver does not match the escrow")]
+    ReceiverMismatch,
+    #[msg("deal_id must equal the sender's next unused deal id")]
+    InvalidDealId,
+    #[msg("Deal id counter overflow")]
+    DealIdOverflow,
+    #[msg("Vault did not receive exactly the escrow amount (transfer fee mints are not supported)")]
+    UnexpectedDepositAmount,
+    #[msg("Vault holds less than the escrow amount")]
+    VaultUnderfunded,
 }

@@ -103,3 +103,82 @@ cargo test --workspace --locked
 ## Что считается современным решением
 
 Современность здесь определяется не только номером версии. Решение должно использовать строгие account constraints, проверяемые state transitions, Token-2022 для нового токена, `token_interface` для совместимости, `transfer_checked` для переводов и воспроизводимые LiteSVM-тесты. Если официальные стабильные рекомендации Solana или Anchor изменятся, студент должен зафиксировать выбранные версии и объяснить отклонение в README.
+
+## Задание 3: Escrow
+
+Программа `programs/escrow` держит токены отправителя (`sender`) в отдельном vault, пока отправитель не отдаст их получателю (`receiver`) или не отменит сделку.
+
+### Аккаунты
+
+| Аккаунт | Адрес (PDA) | Что хранит |
+|---|---|---|
+| `DealCounter` | `["counter", sender]` | `next_deal_id`: следующий свободный номер сделки отправителя. Не закрывается никогда. |
+| `EscrowState` | `["escrow", sender, deal_id (u64 LE)]` | `sender`, `receiver`, `mint`, `amount`, `deal_id`, `bump`, `status` |
+| vault | `["vault", escrow_state]` | Token account (Token-2022 или Token), `authority = escrow_state`, `mint` сделки |
+
+### Инструкции
+
+| Инструкция | Кто подписывает | Что делает |
+|---|---|---|
+| `init_deal_counter` | sender | Один раз создаёт `DealCounter` с `next_deal_id = 0`. Повторный вызов падает: счётчик нельзя обнулить. |
+| `initialize(deal_id, amount)` | sender | Требует `deal_id == next_deal_id`, `amount > 0`, `receiver != sender`. Создаёт `EscrowState` и пустой vault, увеличивает счётчик. |
+| `deposit` | sender | Переводит `amount` в vault через `transfer_checked`. Проверяет, что vault получил ровно `amount`. |
+| `release` | sender | Переводит весь баланс vault на ATA получателя, закрывает vault и `EscrowState`, rent возвращается sender. |
+| `cancel` | sender | Возвращает весь баланс vault отправителю, закрывает vault и `EscrowState`, rent возвращается sender. |
+
+### State machine
+
+```text
+                 initialize                 deposit
+  (нет сделки) ─────────────▶ Created ─────────────▶ Funded
+                                 │                     │   │
+                          cancel │              cancel │   │ release
+                                 ▼                     ▼   ▼
+                            Cancelled ◀────────────────┘  Released
+                     (аккаунты закрыты)            (аккаунты закрыты)
+```
+
+| Из | Инструкция | В | Условие |
+|---|---|---|---|
+| — | `initialize` | `Created` | `deal_id == next_deal_id` |
+| `Created` | `deposit` | `Funded` | vault получил ровно `amount` |
+| `Created`, `Funded` | `cancel` | `Cancelled` | подписал sender |
+| `Funded` | `release` | `Released` | подписал sender, ATA получателя |
+
+Любой другой переход отклоняется (`InvalidStateTransition`). `Released` и `Cancelled` терминальные: `EscrowState` и vault закрываются в той же транзакции, поэтому повторный `release` или `cancel` получает `AccountNotInitialized`. Номер сделки после закрытия не освобождается: `DealCounter` уже ушёл вперёд, и `initialize` со старым `deal_id` получает `InvalidDealId`.
+
+### Threat model
+
+Доверие: sender контролирует сделку целиком. Получатель не подписывает ничего и до `release` ничем не защищён, sender может отменить сделку в любой момент до release. Это escrow «отправитель решает», а не арбитраж между сторонами: таймлока и третьего арбитра нет.
+
+| Угроза | Защита | Тест |
+|---|---|---|
+| Чужой подписант вызывает `release` или `cancel` | `has_one = sender` + `Signer` | `fails_to_release_by_non_sender`, `fails_to_cancel_by_non_sender` |
+| Подмена mint при `deposit`/`release` | `has_one = mint`, `token::mint` на всех token-аккаунтах | `fails_to_deposit_with_substituted_mint`, `fails_to_release_with_substituted_mint` |
+| Подмена получателя | `has_one = receiver` | `fails_to_release_to_substituted_receiver` |
+| Вывод на чужой token account | `associated_token::authority = receiver` | `fails_to_release_into_token_account_of_someone_else` |
+| Вывод на не-ATA аккаунт получателя (другой адрес того же владельца) | `associated_token::*`: принимается только канонический ATA | `fails_to_release_into_non_ata_account_of_receiver` |
+| Повторный `release`/`cancel`, двойной вывод | статус в каждой инструкции, закрытие аккаунтов | `fails_to_release_twice`, `fails_to_cancel_twice`, `fails_to_cancel_after_release` |
+| Повторный `deposit` | `status == Created` | `fails_to_deposit_twice` |
+| Release до депозита | `status == Funded` | `fails_to_release_before_deposit` |
+| Повтор `deal_id` после закрытия сделки | монотонный `DealCounter`, который не закрывается | `fails_to_reopen_deal_id_after_release`, `..._after_cancel`, `fails_to_skip_ahead_in_deal_ids`, `fails_to_reset_deal_counter` |
+| Нехватка баланса у sender | `transfer_checked` падает целиком, статус остаётся `Created` | `fails_to_deposit_with_insufficient_balance` |
+| Посторонний переводит токены в vault, и `close_account` блокирует сделку навсегда | `release` и `cancel` выводят весь баланс vault, а не только `amount` | `tokens_sent_into_vault_by_third_party_do_not_lock_release`, `..._cancel` |
+| Mint с Token-2022 transfer fee: в vault приходит меньше `amount` | `deposit` сверяет прирост баланса vault с `amount` (`UnexpectedDepositAmount`) | нет (стартер создаёт mint без расширений) |
+| Общий vault для разных сделок | vault — PDA от адреса конкретной `EscrowState` | — |
+| Нулевая сумма, sender = receiver | `require!` в `initialize` | `fails_on_zero_amount`, `fails_when_receiver_is_sender` |
+
+Известные ограничения (вне модели, проверьте до mainnet):
+
+- Расширения Token-2022 у mint не проверяются. Permanent delegate может вывести токены из vault, freeze authority может заморозить vault, transfer hook требует дополнительных аккаунтов, и `deposit` упадёт. Для реальных денег нужен allowlist расширений.
+- ATA получателя должен существовать до `release`; программа его не создаёт.
+- Каждая отрицательная проверка сверяет точный код ошибки и сравнивает lamports, owner и данные всех аккаунтов сделки до и после вызова.
+
+### Сборка и тесты
+
+```bash
+anchor build --ignore-keys
+cargo test --workspace --locked
+```
+
+`anchor build` собирает обе программы в `target/deploy/`; `escrow_tests.rs` загружает `escrow.so` и `solana_level_1_token_starter.so` (стартер нужен для создания mint, ATA и выпуска токенов).

@@ -13,6 +13,10 @@ declare_id!("Escrow1111111111111111111111111111111111111");
 pub mod escrow {
     use super::*;
 
+    pub fn init_deal_counter(ctx: Context<InitDealCounter>) -> Result<()> {
+        instructions::init_deal_counter::handler(ctx)
+    }
+
     pub fn initialize(ctx: Context<Initialize>, deal_id: u64, amount: u64) -> Result<()> {
         instructions::initialize::handler(ctx, deal_id, amount)
     }
